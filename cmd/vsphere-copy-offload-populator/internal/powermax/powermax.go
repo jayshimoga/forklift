@@ -18,6 +18,7 @@ import (
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/logger"
 	"github.com/kubev2v/forklift/cmd/vsphere-copy-offload-populator/internal/populator"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 )
 
@@ -31,6 +32,7 @@ type PowermaxClonner struct {
 	maskingViewID  string
 	arrayInfo      populator.StorageArrayInfo
 	log            klog.Logger
+	apiLeaseLocker *UnisphereLeaseLocker
 }
 
 // Ensure PowermaxClonner implements StorageArrayInfoProvider
@@ -39,6 +41,17 @@ var _ populator.StorageArrayInfoProvider = &PowermaxClonner{}
 // GetStorageArrayInfo returns metadata about the PowerMax array for metric labels.
 func (p *PowermaxClonner) GetStorageArrayInfo() populator.StorageArrayInfo {
 	return p.arrayInfo
+}
+
+// withAPILease wraps API operations with a Unisphere API lease if the lease locker is configured.
+// If the lease locker is nil (e.g., in tests or when clientset is not available), it executes
+// the work directly without acquiring a lease.
+func (p *PowermaxClonner) withAPILease(ctx context.Context, work func(ctx context.Context) error) error {
+	if p.apiLeaseLocker != nil {
+		return p.apiLeaseLocker.WithAPILease(ctx, p.symmetrixID, work)
+	}
+	// No lease locker configured - execute work directly
+	return work(ctx)
 }
 
 func (p *PowermaxClonner) MapTarget(targetLUN populator.LUN, mappingContext populator.MappingContext) (populator.LUN, error) {
@@ -138,123 +151,132 @@ func (p *PowermaxClonner) EnsureClonnerIgroup(_ string, clonnerIqn []string) (po
 	p.initiatorID = fmt.Sprintf("xcopy-%s", randomString)
 	p.log.V(2).Info("generated unique initiator group name", "group", p.initiatorID)
 
-	// steps:
-	// 1.create the storage group
-	// 2. create a masking view, add the storage group to it - name it with the same name
-	// 3. create InitiatorGroup on the masking view
-	// 4. add clonnerIqn to that initiar group
-	// 5. add port group with protocol type that match the cloner IQN type, only if they all online
-	p.storageGroupID = fmt.Sprintf("%s-SG", p.initiatorID)
-	p.log.V(2).Info("ensuring storage group exists", "storage_group", p.storageGroupID)
-	err = retryOnTransient(ctx, p.log, "GetStorageGroup", func() error {
-		_, e := p.client.GetStorageGroup(ctx, p.symmetrixID, p.storageGroupID)
-		return e
-	})
-	if err == nil {
-		p.log.V(2).Info("storage group exists", "storage_group", p.storageGroupID)
-	} else {
-		var pmxErr *pmxtypes.Error
-		if errors.As(err, &pmxErr) && pmxErr.HTTPStatusCode == 404 {
-			p.log.V(2).Info("creating storage group", "storage_group", p.storageGroupID)
-			err = retryOnTransient(ctx, p.log, "CreateStorageGroup", func() error {
-				_, e := p.client.CreateStorageGroup(ctx, p.symmetrixID, p.storageGroupID, "none", "", true, nil)
-				return e
-			})
-			if err != nil {
-				return nil, fmt.Errorf("failed to create group: %w", err)
-			}
+	// Wrap all Unisphere API calls in this method with a lease
+	err = p.withAPILease(ctx, func(ctx context.Context) error {
+		// steps:
+		// 1.create the storage group
+		// 2. create a masking view, add the storage group to it - name it with the same name
+		// 3. create InitiatorGroup on the masking view
+		// 4. add clonnerIqn to that initiar group
+		// 5. add port group with protocol type that match the cloner IQN type, only if they all online
+		p.storageGroupID = fmt.Sprintf("%s-SG", p.initiatorID)
+		p.log.V(2).Info("ensuring storage group exists", "storage_group", p.storageGroupID)
+		err := retryOnTransient(ctx, p.log, "GetStorageGroup", func() error {
+			_, e := p.client.GetStorageGroup(ctx, p.symmetrixID, p.storageGroupID)
+			return e
+		})
+		if err == nil {
+			p.log.V(2).Info("storage group exists", "storage_group", p.storageGroupID)
 		} else {
-			return nil, fmt.Errorf("failed to check storage group %s: %w", p.storageGroupID, err)
+			var pmxErr *pmxtypes.Error
+			if errors.As(err, &pmxErr) && pmxErr.HTTPStatusCode == 404 {
+				p.log.V(2).Info("creating storage group", "storage_group", p.storageGroupID)
+				err = retryOnTransient(ctx, p.log, "CreateStorageGroup", func() error {
+					_, e := p.client.CreateStorageGroup(ctx, p.symmetrixID, p.storageGroupID, "none", "", true, nil)
+					return e
+				})
+				if err != nil {
+					return fmt.Errorf("failed to create group: %w", err)
+				}
+			} else {
+				return fmt.Errorf("failed to check storage group %s: %w", p.storageGroupID, err)
+			}
 		}
-	}
 
-	p.log.V(2).Info("storage group ready", "storage_group", p.storageGroupID)
+		p.log.V(2).Info("storage group ready", "storage_group", p.storageGroupID)
 
-	// Fetch port group to determine protocol type
-	var portGroup *pmxtypes.PortGroup
-	err = retryOnTransient(ctx, p.log, "GetPortGroupByID", func() error {
-		var e error
-		portGroup, e = p.client.GetPortGroupByID(ctx, p.symmetrixID, p.portGroup)
-		return e
+		// Fetch port group to determine protocol type
+		var portGroup *pmxtypes.PortGroup
+		err = retryOnTransient(ctx, p.log, "GetPortGroupByID", func() error {
+			var e error
+			portGroup, e = p.client.GetPortGroupByID(ctx, p.symmetrixID, p.portGroup)
+			return e
+		})
+		if err != nil {
+			return fmt.Errorf("failed to get port group %s: %w", p.portGroup, err)
+		}
+		p.log.V(2).Info("port group protocol", "port_group", p.portGroup, "protocol", portGroup.PortGroupProtocol)
+
+		// Filter initiators based on port group protocol
+		filteredInitiators := filterInitiatorsByProtocol(clonnerIqn, portGroup.PortGroupProtocol, p.log)
+		if len(filteredInitiators) == 0 {
+			return fmt.Errorf("no initiators matching protocol %s found in %v", portGroup.PortGroupProtocol, clonnerIqn)
+		}
+		p.log.V(2).Info("filtered initiators by protocol", "protocol", portGroup.PortGroupProtocol, "initiators", filteredInitiators)
+
+		// Direct initiator lookup (1 API call per initiator instead of N+1)
+		for _, filteredInit := range filteredInitiators {
+			lookupID := initiatorToLookupID(filteredInit)
+			var initiator *pmxtypes.Initiator
+
+			if portGroup.PortGroupProtocol == "SCSI_FC" {
+				// FC initiators from ESXi are in WWNN:WWPN format, but the PowerMax API
+				// expects initiator IDs in <director>:<port>:<wwn> format (e.g., OR-2C:0:10000000c99debc3).
+				// Use GetInitiatorList with the WWPN to find the correct PowerMax initiator ID.
+				wwpn := extractWWPN(lookupID)
+				var initList *pmxtypes.InitiatorList
+				err = retryOnTransient(ctx, p.log, "GetInitiatorList", func() error {
+					var e error
+					initList, e = p.client.GetInitiatorList(ctx, p.symmetrixID, wwpn, false, true)
+					return e
+				})
+				if err != nil {
+					return fmt.Errorf("failed to list initiators for WWPN %s: %w", wwpn, err)
+				}
+				if len(initList.InitiatorIDs) == 0 {
+					p.log.V(2).Info("no initiators found for WWPN", "wwpn", wwpn)
+					continue
+				}
+				pmxInitID := initList.InitiatorIDs[0]
+				p.log.V(2).Info("resolved FC initiator", "wwpn", wwpn, "powermax_id", pmxInitID)
+				err = retryOnTransient(ctx, p.log, "GetInitiatorByID", func() error {
+					var e error
+					initiator, e = p.client.GetInitiatorByID(ctx, p.symmetrixID, pmxInitID)
+					return e
+				})
+				if err != nil {
+					return fmt.Errorf("failed to get initiator %s: %w", pmxInitID, err)
+				}
+			} else {
+				// For iSCSI, the IQN is the initiator ID — direct lookup works
+				err = retryOnTransient(ctx, p.log, "GetInitiatorByID", func() error {
+					var e error
+					initiator, e = p.client.GetInitiatorByID(ctx, p.symmetrixID, lookupID)
+					return e
+				})
+				if err != nil {
+					return fmt.Errorf("failed to look up initiator %s: %w", lookupID, err)
+				}
+			}
+
+			hostID := initiator.HostID
+			if hostID == "" {
+				hostID = initiator.Host
+			}
+			if hostID != "" {
+				p.hostID = hostID
+				p.log.Info("found matching host", "host_id", p.hostID, "initiator", lookupID)
+				break
+			}
+		}
+		if p.hostID == "" {
+			return fmt.Errorf("can't find a host on symmetrix %s with initiators matching %v. "+
+				"Ensure the ESXi host has a corresponding host object in PowerMax with the correct FC/iSCSI initiators registered",
+				p.symmetrixID, filteredInitiators)
+		}
+		p.log.Info("found matching host", "host_id", p.hostID, "protocol", portGroup.PortGroupProtocol)
+
+		return nil
 	})
+
 	if err != nil {
-		return nil, fmt.Errorf("failed to get port group %s: %w", p.portGroup, err)
+		return nil, err
 	}
-	p.log.V(2).Info("port group protocol", "port_group", p.portGroup, "protocol", portGroup.PortGroupProtocol)
-
-	// Filter initiators based on port group protocol
-	filteredInitiators := filterInitiatorsByProtocol(clonnerIqn, portGroup.PortGroupProtocol, p.log)
-	if len(filteredInitiators) == 0 {
-		return nil, fmt.Errorf("no initiators matching protocol %s found in %v", portGroup.PortGroupProtocol, clonnerIqn)
-	}
-	p.log.V(2).Info("filtered initiators by protocol", "protocol", portGroup.PortGroupProtocol, "initiators", filteredInitiators)
-
-	// Direct initiator lookup (1 API call per initiator instead of N+1)
-	for _, filteredInit := range filteredInitiators {
-		lookupID := initiatorToLookupID(filteredInit)
-		var initiator *pmxtypes.Initiator
-
-		if portGroup.PortGroupProtocol == "SCSI_FC" {
-			// FC initiators from ESXi are in WWNN:WWPN format, but the PowerMax API
-			// expects initiator IDs in <director>:<port>:<wwn> format (e.g., OR-2C:0:10000000c99debc3).
-			// Use GetInitiatorList with the WWPN to find the correct PowerMax initiator ID.
-			wwpn := extractWWPN(lookupID)
-			var initList *pmxtypes.InitiatorList
-			err = retryOnTransient(ctx, p.log, "GetInitiatorList", func() error {
-				var e error
-				initList, e = p.client.GetInitiatorList(ctx, p.symmetrixID, wwpn, false, true)
-				return e
-			})
-			if err != nil {
-				return nil, fmt.Errorf("failed to list initiators for WWPN %s: %w", wwpn, err)
-			}
-			if len(initList.InitiatorIDs) == 0 {
-				p.log.V(2).Info("no initiators found for WWPN", "wwpn", wwpn)
-				continue
-			}
-			pmxInitID := initList.InitiatorIDs[0]
-			p.log.V(2).Info("resolved FC initiator", "wwpn", wwpn, "powermax_id", pmxInitID)
-			err = retryOnTransient(ctx, p.log, "GetInitiatorByID", func() error {
-				var e error
-				initiator, e = p.client.GetInitiatorByID(ctx, p.symmetrixID, pmxInitID)
-				return e
-			})
-			if err != nil {
-				return nil, fmt.Errorf("failed to get initiator %s: %w", pmxInitID, err)
-			}
-		} else {
-			// For iSCSI, the IQN is the initiator ID — direct lookup works
-			err = retryOnTransient(ctx, p.log, "GetInitiatorByID", func() error {
-				var e error
-				initiator, e = p.client.GetInitiatorByID(ctx, p.symmetrixID, lookupID)
-				return e
-			})
-			if err != nil {
-				return nil, fmt.Errorf("failed to look up initiator %s: %w", lookupID, err)
-			}
-		}
-
-		hostID := initiator.HostID
-		if hostID == "" {
-			hostID = initiator.Host
-		}
-		if hostID != "" {
-			p.hostID = hostID
-			p.log.Info("found matching host", "host_id", p.hostID, "initiator", lookupID)
-			break
-		}
-	}
-	if p.hostID == "" {
-		return nil, fmt.Errorf("can't find a host on symmetrix %s with initiators matching %v. "+
-			"Ensure the ESXi host has a corresponding host object in PowerMax with the correct FC/iSCSI initiators registered",
-			p.symmetrixID, filteredInitiators)
-	}
-	p.log.Info("found matching host", "host_id", p.hostID, "protocol", portGroup.PortGroupProtocol)
 
 	p.log.V(2).Info("port group configured", "port_group", p.portGroup)
 	p.log.Info("initiator group ready", "group", p.initiatorID)
 	mappingContext := map[string]any{}
-	return mappingContext, err
+	return mappingContext, nil
 }
 
 // Map implements populator.StorageApi.
@@ -271,72 +293,94 @@ func (p *PowermaxClonner) Map(_ string, targetLUN populator.LUN, mappingContext 
 	p.log.Info("mapping volume to storage group", "volume", targetLUN.ProviderID, "storage_group", p.storageGroupID)
 
 	ctx := context.TODO()
-	var volumesMapped []string
-	err := retryOnTransient(ctx, p.log, "GetVolumeIDListInStorageGroup", func() error {
-		var e error
-		volumesMapped, e = p.client.GetVolumeIDListInStorageGroup(ctx, p.symmetrixID, p.storageGroupID)
-		return e
-	})
-	if err != nil {
-		return targetLUN, err
-	}
-	if slices.Contains(volumesMapped, targetLUN.ProviderID) {
-		p.log.V(2).Info("volume already mapped to storage group", "volume", targetLUN.ProviderID, "storage_group", p.storageGroupID)
-		return targetLUN, nil
-	}
+	var resultLUN populator.LUN
+	var resultMaskingViewID string
+	var volumeAddedToSG bool
 
-	p.log.V(2).Info("adding volume to storage group", "volume", targetLUN.ProviderID, "storage_group", p.storageGroupID)
-	err = retryOnTransient(ctx, p.log, "AddVolumesToStorageGroupS", func() error {
-		return p.client.AddVolumesToStorageGroupS(ctx, p.symmetrixID, p.storageGroupID, false, targetLUN.ProviderID)
-	})
-	if err != nil {
-		p.log.Info("failed to add volume to storage group", "volume", targetLUN.ProviderID, "storage_group", p.storageGroupID, "err", err)
-		return targetLUN, err
-	}
-
-	var mv *pmxtypes.MaskingView
-	err = retryOnTransient(ctx, p.log, "GetMaskingViewByID", func() error {
-		var e error
-		mv, e = p.client.GetMaskingViewByID(ctx, p.symmetrixID, p.initiatorID)
-		return e
-	})
-	if err != nil {
-		// probably not found, will be created later
-		var pmxErr *pmxtypes.Error
-		if errors.As(err, &pmxErr) && pmxErr.HTTPStatusCode == 404 {
-			p.log.V(2).Info("masking view not found, will be created", "initiator_id", p.initiatorID)
-		} else {
-			return populator.LUN{}, err
-		}
-	}
-
-	if mv == nil {
-		p.log.V(2).Info("creating masking view", "initiator_id", p.initiatorID, "storage_group", p.storageGroupID, "host_id", p.hostID, "port_group", p.portGroup)
-		err = retryOnTransient(ctx, p.log, "CreateMaskingView", func() error {
+	// Wrap all Unisphere API calls in this method with a lease
+	err := p.withAPILease(ctx, func(ctx context.Context) error {
+		var volumesMapped []string
+		err := retryOnTransient(ctx, p.log, "GetVolumeIDListInStorageGroup", func() error {
 			var e error
-			mv, e = p.client.CreateMaskingView(ctx, p.symmetrixID, p.initiatorID, p.storageGroupID, p.hostID, false, p.portGroup)
+			volumesMapped, e = p.client.GetVolumeIDListInStorageGroup(ctx, p.symmetrixID, p.storageGroupID)
 			return e
 		})
 		if err != nil {
-			return populator.LUN{}, err
+			return err
 		}
-		// If mv is still nil after a 409 (treated as success), the masking view
-		// was created by a prior attempt — fetch it.
+		if slices.Contains(volumesMapped, targetLUN.ProviderID) {
+			p.log.V(2).Info("volume already mapped to storage group", "volume", targetLUN.ProviderID, "storage_group", p.storageGroupID)
+			resultLUN = targetLUN
+			return nil
+		}
+
+		p.log.V(2).Info("adding volume to storage group", "volume", targetLUN.ProviderID, "storage_group", p.storageGroupID)
+		err = retryOnTransient(ctx, p.log, "AddVolumesToStorageGroupS", func() error {
+			return p.client.AddVolumesToStorageGroupS(ctx, p.symmetrixID, p.storageGroupID, false, targetLUN.ProviderID)
+		})
+		if err != nil {
+			p.log.Info("failed to add volume to storage group", "volume", targetLUN.ProviderID, "storage_group", p.storageGroupID, "err", err)
+			return err
+		}
+		volumeAddedToSG = true
+
+		var mv *pmxtypes.MaskingView
+		err = retryOnTransient(ctx, p.log, "GetMaskingViewByID", func() error {
+			var e error
+			mv, e = p.client.GetMaskingViewByID(ctx, p.symmetrixID, p.initiatorID)
+			return e
+		})
+		if err != nil {
+			// probably not found, will be created later
+			var pmxErr *pmxtypes.Error
+			if errors.As(err, &pmxErr) && pmxErr.HTTPStatusCode == 404 {
+				p.log.V(2).Info("masking view not found, will be created", "initiator_id", p.initiatorID)
+			} else {
+				return err
+			}
+		}
+
 		if mv == nil {
-			err = retryOnTransient(ctx, p.log, "GetMaskingViewByID", func() error {
+			p.log.V(2).Info("creating masking view", "initiator_id", p.initiatorID, "storage_group", p.storageGroupID, "host_id", p.hostID, "port_group", p.portGroup)
+			err = retryOnTransient(ctx, p.log, "CreateMaskingView", func() error {
 				var e error
-				mv, e = p.client.GetMaskingViewByID(ctx, p.symmetrixID, p.initiatorID)
+				mv, e = p.client.CreateMaskingView(ctx, p.symmetrixID, p.initiatorID, p.storageGroupID, p.hostID, false, p.portGroup)
 				return e
 			})
 			if err != nil {
-				return populator.LUN{}, fmt.Errorf("masking view %s exists (409) but failed to fetch it: %w", p.initiatorID, err)
+				return err
+			}
+			// If mv is still nil after a 409 (treated as success), the masking view
+			// was created by a prior attempt — fetch it.
+			if mv == nil {
+				err = retryOnTransient(ctx, p.log, "GetMaskingViewByID", func() error {
+					var e error
+					mv, e = p.client.GetMaskingViewByID(ctx, p.symmetrixID, p.initiatorID)
+					return e
+				})
+				if err != nil {
+					return fmt.Errorf("masking view %s exists (409) but failed to fetch it: %w", p.initiatorID, err)
+				}
 			}
 		}
+
+		p.log.Info("volume mapped successfully", "volume", targetLUN.ProviderID, "masking_view", mv.MaskingViewID)
+		resultMaskingViewID = mv.MaskingViewID
+		resultLUN = targetLUN
+		return nil
+	})
+
+	if err != nil {
+		// If error occurred after volume was added to SG, return empty LUN to match original behavior.
+		// Otherwise return targetLUN for early errors (e.g., GetVolumeIDListInStorageGroup failed).
+		if volumeAddedToSG {
+			return populator.LUN{}, err
+		}
+		return targetLUN, err
 	}
 
-	p.log.Info("volume mapped successfully", "volume", targetLUN.ProviderID, "masking_view", mv.MaskingViewID)
-	p.maskingViewID = mv.MaskingViewID
-	return targetLUN, err
+	p.maskingViewID = resultMaskingViewID
+	return resultLUN, nil
 }
 
 // ResolvePVToLUN implements populator.StorageApi.
@@ -422,7 +466,7 @@ func (p *PowermaxClonner) UnMap(_ string, targetLUN populator.LUN, mappingContex
 
 var newClientWithArgs = gopowermax.NewClientWithArgs
 
-func NewPowermaxClonner(hostname, username, password string, sslSkipVerify bool) (PowermaxClonner, error) {
+func NewPowermaxClonner(hostname, username, password string, sslSkipVerify bool, clientset kubernetes.Interface) (PowermaxClonner, error) {
 	log := logger.New("powermax")
 
 	symID := os.Getenv("POWERMAX_SYMMETRIX_ID")
@@ -464,10 +508,20 @@ func NewPowermaxClonner(hostname, username, password string, sslSkipVerify bool)
 
 	log.V(2).Info("authenticated to PowerMax", "symmetrix_id", symID)
 
+	// Initialize Unisphere API lease locker
+	var apiLeaseLocker *UnisphereLeaseLocker
+	if clientset != nil {
+		apiLeaseLocker = NewUnisphereLeaseLocker(clientset)
+		log.Info("Unisphere API lease locker initialized", "max_concurrent", apiLeaseLocker.maxConcurrentHolders, "lease_duration", apiLeaseLocker.leaseDuration)
+	} else {
+		log.Info("Unisphere API lease locker disabled (no clientset provided)")
+	}
+
 	clonner := PowermaxClonner{
-		client:      client,
-		symmetrixID: symID,
-		portGroup:   portGroup,
+		client:         client,
+		symmetrixID:    symID,
+		portGroup:      portGroup,
+		apiLeaseLocker: apiLeaseLocker,
 		arrayInfo: populator.StorageArrayInfo{
 			Vendor:  "Dell",
 			Product: "PowerMax",

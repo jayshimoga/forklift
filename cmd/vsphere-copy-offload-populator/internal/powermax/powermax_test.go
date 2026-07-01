@@ -20,14 +20,14 @@ func TestNewPowermaxClonner(t *testing.T) {
 
 	t.Run("should return error if POWERMAX_SYMMETRIX_ID is not set", func(t *testing.T) {
 		os.Unsetenv("POWERMAX_SYMMETRIX_ID")
-		_, err := NewPowermaxClonner("host", "user", "pass", true)
+		_, err := NewPowermaxClonner("host", "user", "pass", true, nil)
 		g.Expect(err).To(gomega.HaveOccurred())
 	})
 
 	t.Run("should return error if POWERMAX_PORT_GROUP_NAME is not set", func(t *testing.T) {
 		os.Setenv("POWERMAX_SYMMETRIX_ID", "123")
 		os.Unsetenv("POWERMAX_PORT_GROUP_NAME")
-		_, err := NewPowermaxClonner("host", "user", "pass", true)
+		_, err := NewPowermaxClonner("host", "user", "pass", true, nil)
 		g.Expect(err).To(gomega.HaveOccurred())
 	})
 
@@ -52,7 +52,7 @@ func TestNewPowermaxClonner(t *testing.T) {
 		}
 		defer func() { newClientWithArgs = origNewClientWithArgs }()
 
-		clonner, err := NewPowermaxClonner("host", "user", "pass", true)
+		clonner, err := NewPowermaxClonner("host", "user", "pass", true, nil)
 		g.Expect(err).ToNot(gomega.HaveOccurred())
 		g.Expect(clonner).ToNot(gomega.BeNil())
 		g.Expect(clonner.symmetrixID).To(gomega.Equal("123"))

@@ -128,7 +128,7 @@ func main() {
 		storageApi = &sm
 	case forklift.StorageVendorProductPowerMax:
 		sm, err := powermax.NewPowermaxClonner(
-			storageHostname, storageUsername, storagePassword, storageSkipSSLVerification == "true")
+			storageHostname, storageUsername, storagePassword, storageSkipSSLVerification == "true", clientSet)
 		if err != nil {
 			klog.Fatalf("failed to initialize PowerMax clonner with %s", err)
 		}
